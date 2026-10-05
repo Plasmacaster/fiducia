@@ -917,8 +917,8 @@ def checkFidelity_jit(responseArray,
 
 def responseArrayMC(responseFrame, channels, randErrors, samples):
     """
-    Generates a perturbed array of response functions based on the random
-    errors associated with each Dante channel.
+    Generates a 3D array of response functions where each 2D array is perturbed
+    by the random errors associated with each Dante channel.
 
     Parameters
     ----------
@@ -965,6 +965,7 @@ def responseArrayMC(responseFrame, channels, randErrors, samples):
 def MC_jit(responseArray,
            signals,
            knots,
+           xInterp,
            initial = np.array([])):  
     """
     Function for running Monte Carlo unfolds to calculate error bars for the
@@ -1003,9 +1004,9 @@ def MC_jit(responseArray,
         differences factor into the final calculation of the error bars.
 
     """
-    # generate an interpolation array for pchip
-    interpLen = responseArray.shape[0]*10
-    xInterp = np.linspace(min(knots), max(knots), num = interpLen)
+    # # generate an interpolation array for pchip
+    # interpLen = responseArray.shape[0]*10
+    # xInterp = np.linspace(min(knots), max(knots), num = interpLen)
     
     # solve for knots with perturbed responseArray
     splineVals = knotSolvePCHIP_jit(signals,
@@ -1013,12 +1014,12 @@ def MC_jit(responseArray,
                                     knots,
                                     initial=initial)
     # generate the spline using the pchip interpolater
-    pchipSpline = pchip_1d(knots, splineVals, xInterp)
+    splineSol = pchip_1d(knots, splineVals, xInterp)
     
     # reconvolve solution with the response functions and compare to inputs
     fidelityVals = checkFidelity_jit(responseArray,
                                      xInterp,
-                                     pchipSpline)
+                                     splineSol)
     
     # calculate the difference between the reconvolution and data                                              
     deltaVals = fidelityVals - signals
@@ -1028,7 +1029,8 @@ def MC_jit(responseArray,
 def run_MC_wrapper(responseFrame,
                    signals, 
                    channels, 
-                   knots, 
+                   knots,
+                   xInterp, 
                    samples, 
                    initial=np.array([])):
     """
@@ -1084,11 +1086,17 @@ def run_MC_wrapper(responseFrame,
                                  channels, 
                                  randErrors, 
                                  samples)
+    
+    # generate an interpolation array for pchip
+    # interpLen = responseMC[0].shape[0]*10
+    # xInterp = np.linspace(min(knots), max(knots), num = interpLen)
+
     for idx in range(samples):
         print(idx)
         responseArray = responseMC[idx]
         splineVals[idx], fidVals[idx], deltaVals[idx] = MC_jit(responseArray,
                                                                signals,
                                                                knots,
+                                                               xInterp,
                                                                initial=initial)
     return splineVals, fidVals, deltaVals
