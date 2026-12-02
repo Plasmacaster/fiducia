@@ -18,7 +18,7 @@ import fiducia.pltDefaults
 import fiducia.loader
 from fiducia.stats import dotVariance
 from fiducia.loader import signalsAtTime
-from numba import jit
+from numba import jit, njit, prange
 # listing all functions declared in this file so that sphinx-automodapi
 # correctly documents them and doesn't document imported functions.
 __all__ = ["linespline",
@@ -409,13 +409,14 @@ def pchip_1d(xData, yData, xInterp, order = 3):
         
     return interp
 
-@jit(nopython=True, parallel = False)
+@jit(nopython=True)
 def minFunc_jit(yKnotVals,
                 responseArray,
                 knots,
                 voltages,
                 y0,
-                xInterp = 'default'):
+                xInterp = 'default',
+                callStart = None):
     """
     Jitted version of minFunc(). See minFunc().
 
@@ -460,8 +461,8 @@ def minFunc_jit(yKnotVals,
     if xInterp == "default":
         interpLen = responseArray.shape[0]*10
         xInt = np.linspace(min(knots), max(knots), interpLen)
+    pchipSol = pchip_1d(knots, yKnotValsGuess, xInt)
     for idx in range(chanNum-1):
-        pchipSol = pchip_1d(knots, yKnotValsGuess, xInt)
         # pchipResp = pchip_1d(responseArray[:, 0],
         #                       responseArray[:, idx+1],
         #                       xInt)
@@ -471,13 +472,65 @@ def minFunc_jit(yKnotVals,
         integCon = np.trapz(convolve, xInt)
         solution[idx] = integCon
     residual = np.sum((solution-voltages)**2)**(1/2)
-    
+
     return residual
+
+
+@jit(nopython=True)
+def minFunc_jit2(yKnotVals,
+                 responseArray,
+                 knots,
+                 voltages,
+                 y0,
+                 xInterp='default',
+                 callStart=None):
+
+    chanNum = responseArray.shape[1]
+
+    # Construct the knot values
+    yKnotValsGuess = np.empty(len(yKnotVals) + 1, dtype=np.float64)
+    yKnotValsGuess[0] = y0
+    yKnotValsGuess[1:] = yKnotVals
+
+    # Construct interpolation grid
+    if xInterp == 'default':
+        interpLen = responseArray.shape[0] * 10
+        xInt = np.linspace(np.min(knots), np.max(knots), interpLen)
+
+    # Calculate PCHIP spline ONCE
+    pchipSol = pchip_1d(knots, yKnotValsGuess, xInt)
+
+    # Interpolate every response channel onto the same grid
+    interpResp = np.empty((len(xInt), chanNum - 1),
+                          dtype=np.float64)
+
+    for idx in range(chanNum - 1):
+        interpResp[:, idx] = np.interp(
+            xInt,
+            responseArray[:, 0],
+            responseArray[:, idx + 1]
+        )
+
+    # Trapezoidal integration weights
+    weightedSpline = pchipSol.copy()
+    weightedSpline[0] *= 0.5
+    weightedSpline[-1] *= 0.5
+
+    dx = (xInt[-1] - xInt[0]) / (len(xInt) - 1)
+
+    # Integrate all response channels simultaneously
+    solution = dx * np.dot(weightedSpline, interpResp)
+
+    # Calculate residual
+    residual = np.sqrt(np.sum((solution - voltages)**2))
+
+    return residual
+
 
 @jit(nopython = True)
 def neldermead(func, x0, args=(),
                maxiter=800, maxfev=np.inf,
-               xatol=1e-6, fatol=1e-1, adaptive=False, bounds = None):
+               xatol=1e-6, fatol=1e-6, adaptive=False, bounds = None):
     """
     Minimization of scalar function of one or more variables using the
     Nelder-Mead algorithm. Adapted from Scipy to work with numba by DH Barnak.
@@ -522,6 +575,7 @@ def neldermead(func, x0, args=(),
        51:1, pp. 259-277
 
     """
+    func_counter = 0
     # _check_unknown_options(unknown_options)
     maxfun = maxfev
 
@@ -562,7 +616,7 @@ def neldermead(func, x0, args=(),
     sim[0] = x0
     for k in range(N):
         # y = np.array(x0, copy=True) #copy array not jit supported
-        y = x0
+        y = x0.copy()
         if y[k] != 0:
             y[k] = (1 + nonzdelt)*y[k]
         else:
@@ -601,6 +655,7 @@ def neldermead(func, x0, args=(),
 
     for k in range(N + 1):
         fsim[k] = func(sim[k], args[0], args[1], args[2], args[3])
+        func_counter += 1
     ind = np.argsort(fsim)
     fsim = np.take(fsim, ind)
     # # fsim = np.sort(fsim)
@@ -612,9 +667,13 @@ def neldermead(func, x0, args=(),
     iterations = 1
     # while (fcalls[0] < maxfun and iterations < maxiter):
     while (iterations < maxiter):
-            if (np.max(np.ravel(np.abs(sim[1:] - sim[0]))) <= xatol or
-                    np.max(np.abs(fsim[0] - fsim[1:])) <= fatol):
-                print("break from xatol fatol")
+            
+            if np.max(np.abs(sim[1:] - sim[0])) <= xatol:
+                # print("break from xatol")
+                break
+
+            if np.max(np.abs(fsim[0] - fsim[1:])) <= fatol:
+                # print("break from fatol")
                 break
 
             # xbar = np.add.reduce(sim[:-1], 0) / N
@@ -624,6 +683,7 @@ def neldermead(func, x0, args=(),
                 xr = np.clip(xr, lower_bound, upper_bound)
             # fxr = func(xr)
             fxr = func(xr, args[0], args[1], args[2], args[3])
+            func_counter += 1
             doshrink = 0
 
             if fxr < fsim[0]:
@@ -632,6 +692,7 @@ def neldermead(func, x0, args=(),
                     xe = np.clip(xe, lower_bound, upper_bound)
                 # fxe = func(xe)
                 fxe = func(xe, args[0], args[1], args[2], args[3])
+                func_counter += 1
 
                 if fxe < fxr:
                     sim[-1] = xe
@@ -651,6 +712,7 @@ def neldermead(func, x0, args=(),
                             xc = np.clip(xc, lower_bound, upper_bound)
                         # fxc = func(xc)
                         fxc = func(xc, args[0], args[1], args[2], args[3])
+                        func_counter += 1
 
                         if fxc <= fxr:
                             sim[-1] = xc
@@ -664,6 +726,7 @@ def neldermead(func, x0, args=(),
                             xcc = np.clip(xcc, lower_bound, upper_bound)
                         # fxcc = func(xcc)
                         fxcc = func(xcc, args[0], args[1], args[2], args[3])
+                        func_counter += 1
 
                         if fxcc < fsim[-1]:
                             sim[-1] = xcc
@@ -682,6 +745,7 @@ def neldermead(func, x0, args=(),
                                             args[1], 
                                             args[2], 
                                             args[3])
+                            func_counter += 1
             iterations += 1
             ind = np.argsort(fsim)
             sim = sim[ind]
@@ -691,6 +755,7 @@ def neldermead(func, x0, args=(),
 
     x = sim[0]
     # x = x0
+    # print(f"Total function calls: {func_counter}")
     return x
     # return sim, fsim
 
@@ -746,7 +811,7 @@ def linespline_jit(signals,
 def knotSolvePCHIP_jit(signals,
                        responseArray, 
                        knots,
-                       initial = np.array([]),
+                       initial = None,
                        xInterp = 'default'):
     """
     Jitted version of knotSolvePCHIP(). See knotSolvePCHIP().
@@ -768,7 +833,7 @@ def knotSolvePCHIP_jit(signals,
         is calculated automatically via the linespline() function if left
         empty. The user is free to specify this initial point independently,
         but typically the guess won't be as good as the linear spline estimate.
-        The default is [].
+        The default is None.
     xInterp : str, optional
         Specifies the number of points to be used in the PCHIP interpolation of
         knots (energies) and knotValues (fluxes). The default is 'default'.
@@ -786,12 +851,12 @@ def knotSolvePCHIP_jit(signals,
     """
     
     # solve linear spline first to provide seeding for Nelder-Mead simplex
-    if len(initial) == 0:
+    if initial is None:
         Linespline = linespline_jit(signals,
                                     responseArray,
                                     knots)
     else:
-        print("use custom seed")
+        # print("use custom seed")
         Linespline = initial
     
     # initial point guess based upon initial linear spline point
@@ -801,7 +866,7 @@ def knotSolvePCHIP_jit(signals,
     bounds = np.array([(0, np.inf)]*len(signals))
     
     # run minimization using Nelder-Mead and scipy minimize function
-    fiduciaSolve = neldermead(minFunc_jit,
+    fiduciaSolve = neldermead(minFunc_jit2,
                               Linespline,
                               args = (responseArray,
                                       knots,
@@ -961,7 +1026,7 @@ def responseArrayMC(responseFrame, channels, randErrors, samples):
             
     return responseArrayMC
 
-@jit(nopython = True, parallel = False)
+@jit(nopython = True, parallel = True)
 def MC_jit(responseArray,
            signals,
            knots,
@@ -1026,6 +1091,31 @@ def MC_jit(responseArray,
 
     return splineVals, fidelityVals, deltaVals
 
+@njit(parallel=True)
+def MC_parallel_jit(responseMC,
+                    signals,
+                    knots,
+                    xInterp,
+                    initial):
+
+    samples = responseMC.shape[0]
+
+    splineVals = np.empty((samples, len(knots)))
+    fidVals = np.empty((samples, len(signals)))
+    deltaVals = np.empty((samples, len(signals)))
+
+    for idx in prange(samples):
+
+        splineVals[idx], fidVals[idx], deltaVals[idx] = MC_jit(
+            responseMC[idx],
+            signals,
+            knots,
+            xInterp,
+            initial=initial
+        )
+
+    return splineVals, fidVals, deltaVals
+
 def run_MC_wrapper(responseFrame,
                    signals, 
                    channels, 
@@ -1078,25 +1168,46 @@ def run_MC_wrapper(responseFrame,
     fidVals = np.zeros((samples, len(channels)))
     deltaVals = np.zeros((samples, len(channels)))
     
-    # get random errors from input channels
-    randErrors, _ = get_errors(channels)
+    # # get random errors from input channels
+    # randErrors, _ = get_errors(channels)
     
-    # generate arrays of random responsed functions
-    responseMC = responseArrayMC(responseFrame, 
-                                 channels, 
-                                 randErrors, 
-                                 samples)
+    # # generate arrays of random responsed functions
+    # responseMC = responseArrayMC(responseFrame, 
+    #                              channels, 
+    #                              randErrors, 
+    #                              samples)
     
-    # generate an interpolation array for pchip
-    # interpLen = responseMC[0].shape[0]*10
-    # xInterp = np.linspace(min(knots), max(knots), num = interpLen)
+    # # generate an interpolation array for pchip
+    # # interpLen = responseMC[0].shape[0]*10
+    # # xInterp = np.linspace(min(knots), max(knots), num = interpLen)
 
-    for idx in range(samples):
-        print(idx)
-        responseArray = responseMC[idx]
-        splineVals[idx], fidVals[idx], deltaVals[idx] = MC_jit(responseArray,
-                                                               signals,
-                                                               knots,
-                                                               xInterp,
-                                                               initial=initial)
+    # for idx in prange(samples):
+    #     print(idx)
+    #     responseArray = responseMC[idx]
+    #     splineVals[idx], fidVals[idx], deltaVals[idx] = MC_jit(responseArray,
+    #                                                            signals,
+    #                                                            knots,
+    #                                                            xInterp,
+    #                                                            initial=initial)
+
+    # Get random errors from input channels
+    randErrors, _ = get_errors(channels)
+
+    # Generate arrays of random response functions
+    responseMC = responseArrayMC(
+        responseFrame,
+        channels,
+        randErrors,
+        samples
+    )
+
+    # Run independent MC optimizations in parallel
+    splineVals, fidVals, deltaVals = MC_parallel_jit(
+        responseMC,
+        signals,
+        knots,
+        xInterp,
+        initial
+)
+
     return splineVals, fidVals, deltaVals
